@@ -3,14 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
-  <title>Flappy Hopper</title>
+  <title>Flappy Hopper DX</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --panel: #1e293b;
+      --bg: #0b1120;
+      --panel: #162033;
       --text: #f8fafc;
-      --accent: #38bdf8;
+      --muted: #94a3b8;
       --gold: #facc15;
+      --cyan: #38bdf8;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
@@ -33,143 +34,278 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 14px;
+      gap: 8px;
+      font-size: 13px;
       padding: 8px 12px;
       background: var(--panel);
       border-radius: 10px;
+      flex-wrap: wrap;
     }
     .hud strong { color: var(--gold); }
+    .hud .combo { color: var(--cyan); font-weight: 700; }
+    .controls { display: flex; gap: 6px; }
+    button {
+      background: #27354f;
+      color: #fff;
+      border: 0;
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #334669; }
     canvas {
       width: 100%;
       aspect-ratio: 3 / 4;
       display: block;
-      background: linear-gradient(180deg, #0ea5e9 0%, #7dd3fc 65%, #bae6fd 100%);
       border-radius: 14px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.5);
       cursor: pointer;
     }
     .hint {
       text-align: center;
       font-size: 12px;
-      color: #94a3b8;
+      color: var(--muted);
     }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="hud">
-      <div>Score: <strong id="score">0</strong></div>
-      <div>Best: <strong id="best">0</strong></div>
-      <button id="muteBtn" type="button" style="background:#334155;color:#fff;border:0;border-radius:6px;padding:4px 10px;cursor:pointer;">Sound: ON</button>
+      <div>Score: <strong id="score">0</strong> <span class="combo" id="combo"></span></div>
+      <div>Flaps: <strong id="flaps">3</strong> · Best: <strong id="best">0</strong></div>
+      <div class="controls">
+        <button id="pauseBtn" type="button">Pause</button>
+        <button id="muteBtn" type="button">Sound: ON</button>
+      </div>
     </div>
     <canvas id="game" width="480" height="640"></canvas>
-    <div class="hint">Space / Click / Tap to flap &amp; jump · Land on ledges or thread the gaps · R to restart</div>
+    <div class="hint">Tap/Click/Space to flap (3 air charges; ledges refill) · P to pause · R to restart</div>
   </div>
 
   <script>
     const canvas = document.getElementById("game");
     const ctx = canvas.getContext("2d");
     const scoreEl = document.getElementById("score");
+    const comboEl = document.getElementById("combo");
+    const flapsEl = document.getElementById("flaps");
     const bestEl = document.getElementById("best");
+    const pauseBtn = document.getElementById("pauseBtn");
     const muteBtn = document.getElementById("muteBtn");
 
-    const BEST_KEY = "flappy_hopper_best_v1";
+    const BEST_KEY = "flappy_hopper_dx_best_v4";
     let best = Number(localStorage.getItem(BEST_KEY) || 0);
     bestEl.textContent = best;
 
-    // Lightweight Web Audio synth (no external files needed)
     let audioCtx = null;
     let muted = false;
-    function beep(freq, duration = 0.08, type = "triangle", gainVal = 0.08) {
+    function sfx(freq, dur = 0.08, type = "triangle", gainVal = 0.07, slideTo = null) {
       if (muted) return;
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const now = audioCtx.currentTime;
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
         osc.type = type;
-        osc.frequency.value = freq;
-        gain.gain.value = gainVal;
+        osc.frequency.setValueAtTime(freq, now);
+        if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, now + dur);
+        gain.gain.setValueAtTime(gainVal, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
         osc.connect(gain);
         gain.connect(audioCtx.destination);
-        osc.start();
-        osc.stop(audioCtx.currentTime + duration);
+        osc.start(now);
+        osc.stop(now + dur);
       } catch (_) {}
     }
 
-    const GROUND_H = 76;
-    const GRAVITY = 1550;
-    const FLAP_VEL = -470;
-    const BASE_SPEED = 195;
+    const GROUND_H = 78;
+    const GRAVITY = 1180;
+    const FLAP_VEL = -450;
+    const MAX_AIR_FLAPS = 3;
+    const BASE_SPEED = 160;
 
-    let state = "ready"; // "ready" | "playing" | "gameover"
+    let state = "ready"; // "ready" | "playing" | "paused" | "gameover"
     let score = 0;
+    let combo = 0;
+    let comboTimer = 0;
     let speed = BASE_SPEED;
-    let spawnTimer = 0;
+    let spawnDist = 0;
     let shake = 0;
+    let worldTime = 0;
+    let lastBaseY = 340;
+    let lastFlapAt = 0;
 
     const player = {
-      x: 115,
+      x: 118,
       y: 260,
-      r: 17,
+      r: 16,
       vy: 0,
+      airFlaps: MAX_AIR_FLAPS,
       grounded: false,
-      rotation: 0
+      rotation: 0,
+      shield: false,
+      magnetTimer: 0,
+      invulnTimer: 0
     };
 
-    /** @type {{x:number, y:number, w:number, h:number, passed:boolean, coin:{x:number,y:number,taken:boolean}|null}[]} */
     let platforms = [];
+    let pickups = [];
+    let particles = [];
+    let popups = [];
+    let clouds = Array.from({ length: 6 }, (_, i) => ({
+      x: i * 110,
+      y: 55 + (i % 3) * 58,
+      s: 0.65 + (i % 3) * 0.25,
+      v: 18 + (i % 3) * 10
+    }));
+
+    function multiplier() {
+      return Math.min(4, 1 + Math.floor(combo / 4));
+    }
+
+    function updateHud() {
+      scoreEl.textContent = score;
+      flapsEl.textContent = player.grounded ? MAX_AIR_FLAPS : player.airFlaps;
+      const m = multiplier();
+      comboEl.textContent = m > 1 ? `x${m}` : "";
+    }
+
+    function spawnBurst(x, y, color, count = 8, speedScale = 1) {
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const sp = (35 + Math.random() * 110) * speedScale;
+        particles.push({
+          x, y,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp,
+          life: 0.3 + Math.random() * 0.2,
+          maxLife: 0.5,
+          r: 2.5 + Math.random() * 3,
+          color
+        });
+      }
+    }
+
+    function addPopup(x, y, text, color = "#fef08a") {
+      popups.push({ x, y, text, color, life: 0.7 });
+    }
+
+    function seedStarterLedges() {
+      platforms = [
+        {
+          x: 150, y: 350, baseY: 350, w: 240, h: 24,
+          kind: "solid", phase: 0, amp: 0,
+          crumbleTimer: 0, falling: false, fallVy: 0, passed: false, landed: false
+        }
+      ];
+      pickups = [
+        { x: 270, y: 312, type: "coin", r: 10 }
+      ];
+      lastBaseY = 350;
+      spawnDist = 40;
+    }
 
     function resetGame() {
       player.y = 260;
       player.vy = 0;
+      player.airFlaps = MAX_AIR_FLAPS;
       player.grounded = false;
       player.rotation = 0;
-      platforms = [];
+      player.shield = false;
+      player.magnetTimer = 0;
+      player.invulnTimer = 0;
+      particles = [];
+      popups = [];
       score = 0;
+      combo = 0;
+      comboTimer = 0;
       speed = BASE_SPEED;
-      spawnTimer = 0.4;
       shake = 0;
-      scoreEl.textContent = "0";
+      pauseBtn.textContent = "Pause";
+      seedStarterLedges();
+      updateHud();
       state = "ready";
     }
 
+    function togglePause() {
+      if (state === "playing") {
+        state = "paused";
+        pauseBtn.textContent = "Resume";
+      } else if (state === "paused") {
+        state = "playing";
+        pauseBtn.textContent = "Pause";
+      }
+    }
+
     function flap() {
+      const now = performance.now();
+      if (now - lastFlapAt < 90) return;
+      lastFlapAt = now;
+
+      if (state === "paused") return;
       if (state === "ready") {
         state = "playing";
         player.vy = FLAP_VEL;
-        beep(520, 0.09);
+        player.airFlaps = MAX_AIR_FLAPS - 1;
+        updateHud();
+        sfx(500, 0.09, "triangle", 0.07, 760);
+        spawnBurst(player.x - 10, player.y + 8, "#f8fafc", 6, 0.6);
         return;
       }
-      if (state === "playing") {
-        player.vy = FLAP_VEL;
-        player.grounded = false;
-        beep(560, 0.08);
-      } else if (state === "gameover") {
+      if (state === "gameover") {
         resetGame();
+        return;
+      }
+      if (player.grounded || player.airFlaps > 0) {
+        player.vy = FLAP_VEL;
+        if (!player.grounded) player.airFlaps -= 1;
+        player.grounded = false;
+        updateHud();
+        sfx(540, 0.09, "triangle", 0.07, 820);
+        spawnBurst(player.x - 8, player.y + 10, "#e0f2fe", 7, 0.65);
       }
     }
 
-    function spawnPlatform() {
+    function spawnChunk() {
       const playH = canvas.height - GROUND_H;
-      const w = 96 + Math.random() * 56;
+      const roll = Math.random();
+      const kind = roll < 0.16 ? "crumble" : roll < 0.45 ? "mover" : "solid";
+      const w = kind === "crumble" ? 120 : 130 + Math.random() * 48;
       const h = 22;
-      const y = 135 + Math.random() * (playH - 220);
-      const hasCoin = Math.random() < 0.75;
+
+      const deltaY = (Math.random() - 0.5) * 135;
+      const baseY = Math.max(170, Math.min(playH - 125, lastBaseY + deltaY));
+      lastBaseY = baseY;
+      const x = canvas.width + 20;
+
       platforms.push({
-        x: canvas.width + 20,
-        y,
-        w,
-        h,
+        x, y: baseY, baseY, w, h,
+        kind,
+        phase: Math.random() * Math.PI * 2,
+        amp: kind === "mover" ? 14 + Math.random() * 10 : 0,
+        crumbleTimer: 0,
+        falling: false,
+        fallVy: 0,
         passed: false,
-        coin: hasCoin ? { x: canvas.width + 20 + w / 2, y: y - 34, taken: false } : null
+        landed: false
       });
+
+      const pRoll = Math.random();
+      if (pRoll < 0.72) {
+        pickups.push({ x: x + w / 2, y: baseY - 36, type: "coin", r: 10 });
+      } else if (pRoll < 0.87) {
+        pickups.push({ x: x + w / 2, y: baseY - 40, type: "shield", r: 12 });
+      } else {
+        pickups.push({ x: x + w / 2, y: baseY - 40, type: "magnet", r: 12 });
+      }
     }
 
-    function gameOver() {
+    function triggerGameOver() {
       if (state === "gameover") return;
       state = "gameover";
       shake = 10;
-      beep(150, 0.22, "sawtooth", 0.09);
+      sfx(180, 0.24, "sawtooth", 0.08, 75);
+      spawnBurst(player.x, player.y, "#f97316", 18, 1.1);
       if (score > best) {
         best = score;
         localStorage.setItem(BEST_KEY, String(best));
@@ -178,14 +314,47 @@
     }
 
     function update(dt) {
-      if (shake > 0) shake = Math.max(0, shake - dt * 35);
+      worldTime += dt;
+      if (shake > 0) shake = Math.max(0, shake - dt * 36);
+
+      for (const c of clouds) {
+        c.x -= c.v * dt * (state === "playing" ? 1.2 : 0.5);
+        if (c.x < -90) c.x = canvas.width + 70;
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.life -= dt;
+        pt.x += pt.vx * dt;
+        pt.y += pt.vy * dt;
+        pt.vy += 300 * dt;
+        if (pt.life <= 0) particles.splice(i, 1);
+      }
+
+      for (let i = popups.length - 1; i >= 0; i--) {
+        const pop = popups[i];
+        pop.life -= dt;
+        pop.y -= 40 * dt;
+        if (pop.life <= 0) popups.splice(i, 1);
+      }
+
       if (state !== "playing") return;
 
-      speed = Math.min(340, BASE_SPEED + score * 4.5);
-      spawnTimer -= dt;
-      if (spawnTimer <= 0) {
-        spawnPlatform();
-        spawnTimer = Math.max(0.85, 1.42 - (speed - BASE_SPEED) * 0.0022);
+      if (player.invulnTimer > 0) player.invulnTimer = Math.max(0, player.invulnTimer - dt);
+      if (player.magnetTimer > 0) player.magnetTimer = Math.max(0, player.magnetTimer - dt);
+      if (comboTimer > 0) {
+        comboTimer -= dt;
+        if (comboTimer <= 0) {
+          combo = 0;
+          updateHud();
+        }
+      }
+
+      speed = Math.min(275, BASE_SPEED + score * 0.9);
+      spawnDist += speed * dt;
+      if (spawnDist >= 220) {
+        spawnChunk();
+        spawnDist = 0;
       }
 
       const prevBottom = player.y + player.r;
@@ -193,110 +362,220 @@
       player.y += player.vy * dt;
       player.grounded = false;
 
-      // Ceiling clamp
       if (player.y - player.r < 8) {
         player.y = 8 + player.r;
-        player.vy = 0;
+        player.vy = Math.max(0, player.vy);
       }
 
-      // Ground collision
       const groundY = canvas.height - GROUND_H;
       if (player.y + player.r >= groundY) {
         player.y = groundY - player.r;
-        gameOver();
+        if (player.shield && player.invulnTimer <= 0) {
+          player.shield = false;
+          player.invulnTimer = 1.0;
+          player.vy = -480;
+          player.airFlaps = MAX_AIR_FLAPS;
+          updateHud();
+          sfx(360, 0.16, "triangle", 0.08, 680);
+          addPopup(player.x, player.y - 24, "BOUNCE SHIELD!", "#38bdf8");
+        } else {
+          triggerGameOver();
+        }
       }
 
-      // Platforms: landing on top counts as a safe platformer bounce/run; hitting side/bottom ends run
       for (const p of platforms) {
         p.x -= speed * dt;
-        if (p.coin) p.coin.x -= speed * dt;
+        if (p.kind === "mover" && !p.falling) {
+          p.phase += dt * 1.9;
+          p.y = p.baseY + Math.sin(p.phase) * p.amp;
+        }
+        if (p.crumbleTimer > 0 && !p.falling) {
+          p.crumbleTimer -= dt;
+          if (p.crumbleTimer <= 0) p.falling = true;
+        }
+        if (p.falling) {
+          p.fallVy += 680 * dt;
+          p.y += p.fallVy * dt;
+        }
 
-        const withinX = player.x + player.r * 0.7 > p.x && player.x - player.r * 0.7 < p.x + p.w;
+        const withinX = player.x + player.r >= p.x - 10 && player.x - player.r <= p.x + p.w + 10;
         const currBottom = player.y + player.r;
 
-        if (withinX && player.vy >= 0 && prevBottom <= p.y + 12 && currBottom >= p.y) {
+        if (!p.falling && withinX && player.vy >= 0 && prevBottom <= p.y + 28 && currBottom >= p.y - 2) {
           player.y = p.y - player.r;
           player.vy = 0;
           player.grounded = true;
-        } else if (
-          player.x + player.r * 0.75 > p.x &&
-          player.x - player.r * 0.75 < p.x + p.w &&
-          player.y + player.r * 0.75 > p.y &&
-          player.y - player.r * 0.75 < p.y + p.h
-        ) {
-          gameOver();
+          player.airFlaps = MAX_AIR_FLAPS;
+          if (p.kind === "crumble" && p.crumbleTimer === 0) {
+            p.crumbleTimer = 0.85;
+          }
+          if (!p.landed) {
+            p.landed = true;
+            combo += 1;
+            comboTimer = 3.2;
+            const pts = 1 * multiplier();
+            score += pts;
+            sfx(660, 0.06, "sine", 0.05);
+            addPopup(player.x, player.y - 24, `+${pts}`);
+          }
+          updateHud();
         }
 
         if (!p.passed && p.x + p.w < player.x - player.r) {
           p.passed = true;
-          score += 1;
-          scoreEl.textContent = score;
-          beep(740, 0.06, "sine", 0.06);
-        }
-
-        if (p.coin && !p.coin.taken) {
-          const dx = player.x - p.coin.x;
-          const dy = player.y - p.coin.y;
-          if (dx * dx + dy * dy < (player.r + 12) ** 2) {
-            p.coin.taken = true;
-            score += 2;
-            scoreEl.textContent = score;
-            beep(980, 0.09, "triangle", 0.07);
+          if (!p.landed) {
+            combo += 1;
+            comboTimer = 3.2;
+            const pts = 1 * multiplier();
+            score += pts;
+            updateHud();
           }
         }
       }
+      platforms = platforms.filter(p => p.x + p.w > -60 && p.y < canvas.height + 90);
 
-      platforms = platforms.filter(p => p.x + p.w > -40);
+      for (let i = pickups.length - 1; i >= 0; i--) {
+        const pk = pickups[i];
+        pk.x -= speed * dt;
+        if (player.magnetTimer > 0 && pk.type === "coin") {
+          const dx = player.x - pk.x;
+          const dy = player.y - pk.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          if (dist < 230) {
+            pk.x += (dx / dist) * 390 * dt;
+            pk.y += (dy / dist) * 390 * dt;
+          }
+        }
+        const hit = Math.hypot(player.x - pk.x, player.y - pk.y) < player.r + pk.r + 5;
+        if (hit) {
+          if (pk.type === "coin") {
+            combo += 1;
+            comboTimer = 3.2;
+            const pts = 2 * multiplier();
+            score += pts;
+            updateHud();
+            sfx(960, 0.09, "triangle", 0.07, 1320);
+            spawnBurst(pk.x, pk.y, "#facc15", 7, 0.75);
+            addPopup(pk.x, pk.y - 10, `+${pts}`, "#facc15");
+          } else if (pk.type === "shield") {
+            player.shield = true;
+            sfx(620, 0.14, "sine", 0.07, 940);
+            addPopup(pk.x, pk.y - 10, "SHIELD ON", "#38bdf8");
+          } else if (pk.type === "magnet") {
+            player.magnetTimer = 8.5;
+            sfx(520, 0.14, "triangle", 0.07, 880);
+            addPopup(pk.x, pk.y - 10, "MAGNET!", "#f472b6");
+          }
+          pickups.splice(i, 1);
+        } else if (pk.x < -40) {
+          pickups.splice(i, 1);
+        }
+      }
 
-      const targetRot = player.grounded ? 0 : Math.max(-0.45, Math.min(1.1, player.vy / 650));
+      const targetRot = player.grounded ? 0 : Math.max(-0.45, Math.min(0.95, player.vy / 680));
       player.rotation += (targetRot - player.rotation) * Math.min(1, dt * 14);
     }
 
     function draw() {
       ctx.save();
-      if (shake > 0) {
-        ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
-      }
+      if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
 
-      // Background sky gradient (re-drawn cleanly)
       const sky = ctx.createLinearGradient(0, 0, 0, canvas.height - GROUND_H);
-      sky.addColorStop(0, "#0284c7");
-      sky.addColorStop(0.65, "#38bdf8");
-      sky.addColorStop(1, "#bae6fd");
+      sky.addColorStop(0, "#0369a1");
+      sky.addColorStop(0.55, "#38bdf8");
+      sky.addColorStop(1, "#e0f2fe");
       ctx.fillStyle = sky;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      // Platforms & coins
-      for (const p of platforms) {
-        ctx.fillStyle = "#14532d";
+      ctx.fillStyle = "rgba(255,255,255,0.72)";
+      for (const c of clouds) {
         ctx.beginPath();
-        ctx.roundRect(p.x, p.y, p.w, p.h, 6);
+        ctx.arc(c.x, c.y, 20 * c.s, 0, Math.PI * 2);
+        ctx.arc(c.x + 18 * c.s, c.y - 6 * c.s, 24 * c.s, 0, Math.PI * 2);
+        ctx.arc(c.x + 38 * c.s, c.y, 18 * c.s, 0, Math.PI * 2);
         ctx.fill();
+      }
 
-        ctx.fillStyle = "#22c55e";
-        ctx.fillRect(p.x + 2, p.y, p.w - 4, 6);
+      for (const p of platforms) {
+        const jitterX = p.crumbleTimer > 0 && !p.falling ? (Math.random() - 0.5) * 6 : 0;
+        ctx.save();
+        ctx.translate(jitterX, 0);
+        if (p.kind === "crumble") {
+          ctx.fillStyle = "#9a3412";
+          ctx.beginPath();
+          ctx.roundRect(p.x, p.y, p.w, p.h, 6);
+          ctx.fill();
+          ctx.fillStyle = "#fb923c";
+          ctx.fillRect(p.x + 3, p.y, p.w - 6, 6);
+        } else if (p.kind === "mover") {
+          ctx.fillStyle = "#1d4ed8";
+          ctx.beginPath();
+          ctx.roundRect(p.x, p.y, p.w, p.h, 6);
+          ctx.fill();
+          ctx.fillStyle = "#60a5fa";
+          ctx.fillRect(p.x + 3, p.y, p.w - 6, 6);
+        } else {
+          ctx.fillStyle = "#14532d";
+          ctx.beginPath();
+          ctx.roundRect(p.x, p.y, p.w, p.h, 6);
+          ctx.fill();
+          ctx.fillStyle = "#22c55e";
+          ctx.fillRect(p.x + 3, p.y, p.w - 6, 6);
+        }
+        ctx.restore();
+      }
 
-        if (p.coin && !p.coin.taken) {
+      for (const pk of pickups) {
+        const bob = Math.sin(worldTime * 6 + pk.x * 0.03) * 3;
+        if (pk.type === "coin") {
           ctx.fillStyle = "#facc15";
           ctx.beginPath();
-          ctx.arc(p.coin.x, p.coin.y, 10, 0, Math.PI * 2);
+          ctx.arc(pk.x, pk.y + bob, pk.r, 0, Math.PI * 2);
           ctx.fill();
-          ctx.strokeStyle = "#fef08a";
+          ctx.strokeStyle = "#fef9c3";
           ctx.lineWidth = 2;
           ctx.stroke();
+        } else if (pk.type === "shield") {
+          ctx.fillStyle = "#0ea5e9";
+          ctx.beginPath();
+          ctx.arc(pk.x, pk.y + bob, pk.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#fff";
+          ctx.font = "700 12px system-ui";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("S", pk.x, pk.y + bob + 0.5);
+        } else {
+          ctx.fillStyle = "#ec4899";
+          ctx.beginPath();
+          ctx.arc(pk.x, pk.y + bob, pk.r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#fff";
+          ctx.font = "700 12px system-ui";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("M", pk.x, pk.y + bob + 0.5);
         }
       }
 
-      // Ground
       const groundY = canvas.height - GROUND_H;
       ctx.fillStyle = "#15803d";
       ctx.fillRect(0, groundY, canvas.width, 18);
       ctx.fillStyle = "#78350f";
       ctx.fillRect(0, groundY + 18, canvas.width, GROUND_H - 18);
 
-      // Player
+      for (const pt of particles) {
+        ctx.globalAlpha = Math.max(0, pt.life / pt.maxLife);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
       ctx.save();
       ctx.translate(player.x, player.y);
+      if (player.invulnTimer > 0 && Math.floor(worldTime * 18) % 2 === 0) ctx.globalAlpha = 0.55;
       ctx.rotate(player.rotation);
       ctx.fillStyle = "#fbbf24";
       ctx.beginPath();
@@ -313,21 +592,50 @@
       ctx.lineTo(player.r - 2, 7);
       ctx.closePath();
       ctx.fill();
+      if (player.shield) {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, player.r + 6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
       ctx.restore();
 
-      // Overlay states
+      if (player.magnetTimer > 0) {
+        ctx.fillStyle = "rgba(15,23,42,0.7)";
+        ctx.fillRect(14, 14, 120, 8);
+        ctx.fillStyle = "#f472b6";
+        ctx.fillRect(14, 14, 120 * Math.min(1, player.magnetTimer / 8.5), 8);
+      }
+
+      ctx.textAlign = "center";
+      ctx.font = "700 15px system-ui";
+      for (const pop of popups) {
+        ctx.globalAlpha = Math.min(1, pop.life * 1.6);
+        ctx.fillStyle = pop.color;
+        ctx.fillText(pop.text, pop.x, pop.y);
+      }
+      ctx.globalAlpha = 1;
+
       if (state !== "playing") {
-        ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+        ctx.fillStyle = "rgba(15, 23, 42, 0.58)";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.fillStyle = "#f8fafc";
-        ctx.textAlign = "center";
-        ctx.font = "700 34px system-ui, sans-serif";
-        ctx.fillText(state === "ready" ? "FLAPPY HOPPER" : "GAME OVER", canvas.width / 2, 260);
-        ctx.font = "500 17px system-ui, sans-serif";
+        ctx.font = "700 32px system-ui";
         ctx.fillText(
-          state === "ready" ? "Tap, click, or press Space to start" : `Score: ${score}  ·  Tap or R to retry`,
+          state === "ready" ? "FLAPPY HOPPER DX" : state === "paused" ? "PAUSED" : "GAME OVER",
           canvas.width / 2,
-          302
+          255
+        );
+        ctx.font = "500 16px system-ui";
+        ctx.fillText(
+          state === "ready"
+            ? "Tap, click, or press Space to launch"
+            : state === "paused"
+            ? "Press P or Resume to continue"
+            : `Score: ${score} · Best: ${best} · Tap or R to retry`,
+          canvas.width / 2,
+          296
         );
       }
 
@@ -343,6 +651,8 @@
       requestAnimationFrame(loop);
     }
 
+    seedStarterLedges();
+    updateHud();
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       flap();
@@ -351,10 +661,13 @@
       if (e.code === "Space" || e.code === "ArrowUp") {
         e.preventDefault();
         flap();
+      } else if (e.key === "p" || e.key === "P") {
+        togglePause();
       } else if (e.key === "r" || e.key === "R") {
         resetGame();
       }
     });
+    pauseBtn.addEventListener("click", togglePause);
     muteBtn.addEventListener("click", () => {
       muted = !muted;
       muteBtn.textContent = muted ? "Sound: OFF" : "Sound: ON";
