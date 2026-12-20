@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Flappy Hopper</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --text: #f8fafc;
+      --accent: #38bdf8;
+      --gold: #facc15;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      touch-action: manipulation;
+    }
+    .wrap {
+      width: min(96vw, 480px);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .hud {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 14px;
+      padding: 8px 12px;
+      background: var(--panel);
+      border-radius: 10px;
+    }
+    .hud strong { color: var(--gold); }
+    canvas {
+      width: 100%;
+      aspect-ratio: 3 / 4;
+      display: block;
+      background: linear-gradient(180deg, #0ea5e9 0%, #7dd3fc 65%, #bae6fd 100%);
+      border-radius: 14px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      cursor: pointer;
+    }
+    .hint {
+      text-align: center;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>Score: <strong id="score">0</strong></div>
+      <div>Best: <strong id="best">0</strong></div>
+      <button id="muteBtn" type="button" style="background:#334155;color:#fff;border:0;border-radius:6px;padding:4px 10px;cursor:pointer;">Sound: ON</button>
+    </div>
+    <canvas id="game" width="480" height="640"></canvas>
+    <div class="hint">Space / Click / Tap to flap &amp; jump · Land on ledges or thread the gaps · R to restart</div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const scoreEl = document.getElementById("score");
+    const bestEl = document.getElementById("best");
+    const muteBtn = document.getElementById("muteBtn");
+
+    const BEST_KEY = "flappy_hopper_best_v1";
+    let best = Number(localStorage.getItem(BEST_KEY) || 0);
+    bestEl.textContent = best;
+
+    // Lightweight Web Audio synth (no external files needed)
+    let audioCtx = null;
+    let muted = false;
+    function beep(freq, duration = 0.08, type = "triangle", gainVal = 0.08) {
+      if (muted) return;
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        gain.gain.value = gainVal;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+      } catch (_) {}
+    }
+
+    const GROUND_H = 76;
+    const GRAVITY = 1550;
+    const FLAP_VEL = -470;
+    const BASE_SPEED = 195;
+
+    let state = "ready"; // "ready" | "playing" | "gameover"
+    let score = 0;
+    let speed = BASE_SPEED;
+    let spawnTimer = 0;
+    let shake = 0;
+
+    const player = {
+      x: 115,
+      y: 260,
+      r: 17,
+      vy: 0,
+      grounded: false,
+      rotation: 0
+    };
+
+    /** @type {{x:number, y:number, w:number, h:number, passed:boolean, coin:{x:number,y:number,taken:boolean}|null}[]} */
+    let platforms = [];
+
+    function resetGame() {
+      player.y = 260;
+      player.vy = 0;
+      player.grounded = false;
+      player.rotation = 0;
+      platforms = [];
+      score = 0;
+      speed = BASE_SPEED;
+      spawnTimer = 0.4;
+      shake = 0;
+      scoreEl.textContent = "0";
+      state = "ready";
+    }
+
+    function flap() {
+      if (state === "ready") {
+        state = "playing";
+        player.vy = FLAP_VEL;
+        beep(520, 0.09);
+        return;
+      }
+      if (state === "playing") {
+        player.vy = FLAP_VEL;
+        player.grounded = false;
+        beep(560, 0.08);
+      } else if (state === "gameover") {
+        resetGame();
+      }
+    }
+
+    function spawnPlatform() {
+      const playH = canvas.height - GROUND_H;
+      const w = 96 + Math.random() * 56;
+      const h = 22;
+      const y = 135 + Math.random() * (playH - 220);
+      const hasCoin = Math.random() < 0.75;
+      platforms.push({
+        x: canvas.width + 20,
+        y,
+        w,
+        h,
+        passed: false,
+        coin: hasCoin ? { x: canvas.width + 20 + w / 2, y: y - 34, taken: false } : null
+      });
+    }
+
+    function gameOver() {
+      if (state === "gameover") return;
+      state = "gameover";
+      shake = 10;
+      beep(150, 0.22, "sawtooth", 0.09);
+      if (score > best) {
+        best = score;
+        localStorage.setItem(BEST_KEY, String(best));
+        bestEl.textContent = best;
+      }
+    }
+
+    function update(dt) {
+      if (shake > 0) shake = Math.max(0, shake - dt * 35);
+      if (state !== "playing") return;
+
+      speed = Math.min(340, BASE_SPEED + score * 4.5);
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) {
+        spawnPlatform();
+        spawnTimer = Math.max(0.85, 1.42 - (speed - BASE_SPEED) * 0.0022);
+      }
+
+      const prevBottom = player.y + player.r;
+      player.vy += GRAVITY * dt;
+      player.y += player.vy * dt;
+      player.grounded = false;
+
+      // Ceiling clamp
+      if (player.y - player.r < 8) {
+        player.y = 8 + player.r;
+        player.vy = 0;
+      }
+
+      // Ground collision
+      const groundY = canvas.height - GROUND_H;
+      if (player.y + player.r >= groundY) {
+        player.y = groundY - player.r;
+        gameOver();
+      }
+
+      // Platforms: landing on top counts as a safe platformer bounce/run; hitting side/bottom ends run
+      for (const p of platforms) {
+        p.x -= speed * dt;
+        if (p.coin) p.coin.x -= speed * dt;
+
+        const withinX = player.x + player.r * 0.7 > p.x && player.x - player.r * 0.7 < p.x + p.w;
+        const currBottom = player.y + player.r;
+
+        if (withinX && player.vy >= 0 && prevBottom <= p.y + 12 && currBottom >= p.y) {
+          player.y = p.y - player.r;
+          player.vy = 0;
+          player.grounded = true;
+        } else if (
+          player.x + player.r * 0.75 > p.x &&
+          player.x - player.r * 0.75 < p.x + p.w &&
+          player.y + player.r * 0.75 > p.y &&
+          player.y - player.r * 0.75 < p.y + p.h
+        ) {
+          gameOver();
+        }
+
+        if (!p.passed && p.x + p.w < player.x - player.r) {
+          p.passed = true;
+          score += 1;
+          scoreEl.textContent = score;
+          beep(740, 0.06, "sine", 0.06);
+        }
+
+        if (p.coin && !p.coin.taken) {
+          const dx = player.x - p.coin.x;
+          const dy = player.y - p.coin.y;
+          if (dx * dx + dy * dy < (player.r + 12) ** 2) {
+            p.coin.taken = true;
+            score += 2;
+            scoreEl.textContent = score;
+            beep(980, 0.09, "triangle", 0.07);
+          }
+        }
+      }
+
+      platforms = platforms.filter(p => p.x + p.w > -40);
+
+      const targetRot = player.grounded ? 0 : Math.max(-0.45, Math.min(1.1, player.vy / 650));
+      player.rotation += (targetRot - player.rotation) * Math.min(1, dt * 14);
+    }
+
+    function draw() {
+      ctx.save();
+      if (shake > 0) {
+        ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+      }
+
+      // Background sky gradient (re-drawn cleanly)
+      const sky = ctx.createLinearGradient(0, 0, 0, canvas.height - GROUND_H);
+      sky.addColorStop(0, "#0284c7");
+      sky.addColorStop(0.65, "#38bdf8");
+      sky.addColorStop(1, "#bae6fd");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Platforms & coins
+      for (const p of platforms) {
+        ctx.fillStyle = "#14532d";
+        ctx.beginPath();
+        ctx.roundRect(p.x, p.y, p.w, p.h, 6);
+        ctx.fill();
+
+        ctx.fillStyle = "#22c55e";
+        ctx.fillRect(p.x + 2, p.y, p.w - 4, 6);
+
+        if (p.coin && !p.coin.taken) {
+          ctx.fillStyle = "#facc15";
+          ctx.beginPath();
+          ctx.arc(p.coin.x, p.coin.y, 10, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#fef08a";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      }
+
+      // Ground
+      const groundY = canvas.height - GROUND_H;
+      ctx.fillStyle = "#15803d";
+      ctx.fillRect(0, groundY, canvas.width, 18);
+      ctx.fillStyle = "#78350f";
+      ctx.fillRect(0, groundY + 18, canvas.width, GROUND_H - 18);
+
+      // Player
+      ctx.save();
+      ctx.translate(player.x, player.y);
+      ctx.rotate(player.rotation);
+      ctx.fillStyle = "#fbbf24";
+      ctx.beginPath();
+      ctx.arc(0, 0, player.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#0f172a";
+      ctx.beginPath();
+      ctx.arc(6, -4, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#f97316";
+      ctx.beginPath();
+      ctx.moveTo(player.r - 2, -3);
+      ctx.lineTo(player.r + 11, 2);
+      ctx.lineTo(player.r - 2, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      // Overlay states
+      if (state !== "playing") {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#f8fafc";
+        ctx.textAlign = "center";
+        ctx.font = "700 34px system-ui, sans-serif";
+        ctx.fillText(state === "ready" ? "FLAPPY HOPPER" : "GAME OVER", canvas.width / 2, 260);
+        ctx.font = "500 17px system-ui, sans-serif";
+        ctx.fillText(
+          state === "ready" ? "Tap, click, or press Space to start" : `Score: ${score}  ·  Tap or R to retry`,
+          canvas.width / 2,
+          302
+        );
+      }
+
+      ctx.restore();
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      flap();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space" || e.code === "ArrowUp") {
+        e.preventDefault();
+        flap();
+      } else if (e.key === "r" || e.key === "R") {
+        resetGame();
+      }
+    });
+    muteBtn.addEventListener("click", () => {
+      muted = !muted;
+      muteBtn.textContent = muted ? "Sound: OFF" : "Sound: ON";
+    });
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
